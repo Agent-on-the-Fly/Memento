@@ -117,6 +117,17 @@ except Exception as _e:
     load_pool = None
     logger.warning("Memory retriever not available: %s", _e)
 
+# Import MemoryManager for adaptive deduplication
+USE_MEMORY_MANAGER = os.getenv("USE_MEMORY_MANAGER", "false").lower() == "true"
+try:
+    from memory_manager import MemoryManager
+    if USE_MEMORY_MANAGER:
+        logger.info("MemoryManager enabled - using adaptive deduplication")
+except Exception as _e:
+    MemoryManager = None
+    USE_MEMORY_MANAGER = False
+    logger.warning("MemoryManager not available: %s", _e)
+
 
 def build_prompt_from_cases(task_text: str, retrieved_cases: list[dict]) -> str:
     positive_cases: list[dict] = []
@@ -298,6 +309,15 @@ class HierarchicalClient:
         self.shared_history: List[Dict[str, str]] = []
         self._memory_pool = None
         self._memory_metadata = None
+        
+        # Initialize MemoryManager if enabled
+        self.memory_manager = None
+        if USE_MEMORY_MANAGER and MemoryManager is not None:
+            self.memory_manager = MemoryManager(
+                memory_path=MEMORY_JSONL_PATH,
+                max_capacity=int(os.getenv("MEMORY_MAX_CAPACITY", "2000"))
+            )
+            logger.info("MemoryManager initialized (max_capacity=%d)", self.memory_manager.max_capacity)
 
     async def connect_to_servers(self, scripts: List[str]):
         self.exit_stack = AsyncExitStack()
@@ -342,6 +362,28 @@ class HierarchicalClient:
                 self._memory_pool = None
                 self._memory_metadata = None
 
+    def _get_query_embedding(self, query: str):
+        """Get embedding for a query using the retriever's model"""
+        if not retriever:
+            return None
+        try:
+            import torch
+            # Use retriever's tokenizer and model to get embedding
+            inputs = retriever.tokenizer([query], padding=True, truncation=True, return_tensors="pt")
+            inputs = {k: v.to(retriever.device) for k, v in inputs.items()}
+            
+            with torch.no_grad():
+                outputs = retriever.model.sentence_bert(
+                    inputs['input_ids'],
+                    attention_mask=inputs['attention_mask']
+                )
+                # Use [CLS] token embedding
+                embedding = outputs.last_hidden_state[:, 0, :].cpu().numpy()[0]
+            return embedding
+        except Exception as e:
+            logger.warning(f"Failed to get embedding: {e}")
+            return None
+    
     def _retrieve_cases(self, query: str) -> List[Dict[str, Any]]:
         if not retriever or not self._memory_pool:
             return []
@@ -579,9 +621,34 @@ async def main():
                     save_training_data(q, rec.retrieved_cases, is_correct)
 
                 case_label = "positive" if is_correct else "negative"
-                save_memory_entry(q, rec.plan_json or "", case_label)
+                reward = 1.0 if is_correct else 0.0
+                
+                # Use MemoryManager if enabled, otherwise fallback to original
+                if client.memory_manager:
+                    query_embedding = client._get_query_embedding(q)
+                    if query_embedding is not None:
+                        client.memory_manager.add_case(
+                            query=q,
+                            query_embedding=query_embedding,
+                            plan=rec.plan_json or "",
+                            reward=reward,
+                            case_label=case_label,
+                            iteration=task_id
+                        )
+                        # Log statistics every 50 cases
+                        if task_id % 50 == 0:
+                            stats = client.memory_manager.get_stats()
+                            logger.info(f"Memory stats: {stats}")
+                    else:
+                        # Fallback if embedding fails
+                        save_memory_entry(q, rec.plan_json or "", case_label)
+                else:
+                    # Original behavior
+                    save_memory_entry(q, rec.plan_json or "", case_label)
 
-                client._load_memory()
+                # Only reload memory if not using MemoryManager
+                if not client.memory_manager:
+                    client._load_memory()
 
             except Exception as e:
                 logger.error("Error processing query: %s", e, exc_info=True)
