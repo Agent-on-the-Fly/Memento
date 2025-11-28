@@ -1,7 +1,18 @@
 #!/usr/bin/env python3
 """
-Test MemoryManager without running full agent (no MCP servers needed)
-This simulates adding cases and checks if deduplication works
+Test MemoryManager - Simulates agent behavior to test memory efficiency improvements.
+
+This is a SIMULATION test. It proves the MECHANISM works but does not prove
+actual accuracy improvements. Real accuracy testing requires running the full
+agent on the DeepResearcher dataset with MCP servers.
+
+What this test validates:
+- Fix 1 (Deduplication): Similar queries are rejected
+- Fix 2 (Negative Validation): Malformed/garbage negatives are rejected
+
+What this test does NOT prove:
+- Actual F1 score changes on real data
+- Real efficiency improvements (simulated only)
 """
 
 import sys
@@ -21,27 +32,61 @@ import numpy as np
 import json
 from memory_manager import MemoryManager
 
+
+def create_valid_plan(query: str) -> str:
+    """Create a properly structured plan JSON"""
+    return json.dumps({
+        "plan": [
+            {"id": 1, "description": f"Search for: {query}"},
+            {"id": 2, "description": "Analyze results"},
+            {"id": 3, "description": "Summarize findings"}
+        ]
+    })
+
+
+def create_invalid_plan() -> str:
+    """Create an invalid/malformed plan (for testing negative validation)"""
+    invalid_plans = [
+        "",  # Empty
+        "not json",  # Not JSON
+        "{}",  # Missing plan key
+        '{"plan": []}',  # Empty plan list
+        '{"plan": [{"id": 1}]}',  # No description
+    ]
+    return np.random.choice(invalid_plans)
+
+
 def simulate_agent_run(num_queries=100):
-    """Simulate agent processing queries and adding to memory"""
+    """
+    Simulate agent processing queries with both valid and invalid cases.
+    
+    This tests:
+    - Fix 1: Duplicate rejection via embedding similarity
+    - Fix 2: Invalid negative rejection via structural/semantic checks
+    """
     
     print("\n" + "="*70)
-    print("MEMORY EFFICIENCY TEST - Simulated Agent Run")
+    print("MEMORY EFFICIENCY TEST - Simulation")
     print("="*70)
+    print("\nNOTE: This is a simulation. Results show mechanism works,")
+    print("      not actual accuracy improvements on real data.")
     print(f"\nSimulating {num_queries} queries...")
-    print("This tests deduplication without running the full agent\n")
     
     # Initialize MemoryManager
     memory_path = REPO_ROOT / "memory" / "memory_test.jsonl"
     if memory_path.exists():
-        memory_path.unlink()  # Start fresh
+        memory_path.unlink()
     
     mm = MemoryManager(str(memory_path), max_capacity=2000)
     
-    # Simulate queries (some similar, some unique)
-    embeddings = []
-    queries = []
+    # Track what was submitted vs accepted
+    submitted_positives = 0
+    submitted_negatives = 0
+    submitted_invalid_negatives = 0  # Intentionally invalid
     
-    # Generate base queries
+    embeddings = []
+    
+    # Base queries for generating similar ones
     base_queries = [
         "What is the capital of France?",
         "How does photosynthesis work?",
@@ -55,39 +100,50 @@ def simulate_agent_run(num_queries=100):
         "What is data science?",
     ]
     
-    print("STATS Progress:")
-    duplicates_rejected = 0
-    cases_added = 0
+    print("\nProgress:")
     
     for i in range(num_queries):
-        # Create query (some duplicates)
+        # Determine query type
         if i < len(base_queries):
+            # First 10: unique base queries
             query = base_queries[i]
-            # Create unique embedding
             emb = np.random.randn(768)
-        elif i < num_queries * 0.3:  # 30% near-duplicates
-            query = base_queries[i % len(base_queries)] + " (variation)"
-            # Similar embedding to original
+            is_duplicate = False
+        elif i < num_queries * 0.2:
+            # 20%: near-duplicates (test Fix 1)
             base_idx = i % len(base_queries)
+            query = base_queries[base_idx] + f" variation {i}"
             if base_idx < len(embeddings):
                 emb = embeddings[base_idx] + np.random.randn(768) * 0.05
             else:
                 emb = np.random.randn(768)
-        else:  # 70% unique
-            query = f"Unique query {i}"
+            is_duplicate = True
+        else:
+            # 80%: unique queries
+            query = f"Unique research question number {i}"
             emb = np.random.randn(768)
+            is_duplicate = False
         
-        # Simulate plan
-        plan = json.dumps({
-            "plan": [
-                {"id": 1, "description": f"Search for information about: {query}"},
-                {"id": 2, "description": "Summarize findings"}
-            ]
-        })
+        # Determine success/failure (affects label)
+        # 70% success rate for unique, 50% for duplicates
+        success_rate = 0.5 if is_duplicate else 0.7
+        is_success = np.random.rand() < success_rate
         
-        # Simulate reward (80% success rate)
-        reward = 1.0 if np.random.rand() > 0.2 else 0.0
-        label = "positive" if reward > 0.5 else "negative"
+        # Create plan - some negatives get invalid plans (test Fix 2)
+        if not is_success and np.random.rand() < 0.3:
+            # 30% of negatives are malformed (test Fix 2)
+            plan = create_invalid_plan()
+            submitted_invalid_negatives += 1
+        else:
+            plan = create_valid_plan(query)
+        
+        reward = 1.0 if is_success else 0.0
+        label = "positive" if is_success else "negative"
+        
+        if is_success:
+            submitted_positives += 1
+        else:
+            submitted_negatives += 1
         
         # Try to add
         added = mm.add_case(
@@ -100,16 +156,15 @@ def simulate_agent_run(num_queries=100):
         )
         
         if added:
-            cases_added += 1
             embeddings.append(emb)
-            queries.append(query)
-        else:
-            duplicates_rejected += 1
         
-        # Progress indicator
-        if (i + 1) % 10 == 0:
-            print(f"   Processed {i+1}/{num_queries} queries "
-                  f"(Added: {cases_added}, Rejected: {duplicates_rejected})")
+        # Progress every 20 queries
+        if (i + 1) % 20 == 0:
+            stats = mm.get_stats()
+            print(f"   [{i+1:3d}/{num_queries}] "
+                  f"Cases: {stats['total_cases']} | "
+                  f"Dup rejected: {stats['duplicates_rejected']} | "
+                  f"Invalid neg rejected: {stats['invalid_negatives_rejected']}")
     
     # Final statistics
     print("\n" + "="*70)
@@ -117,51 +172,65 @@ def simulate_agent_run(num_queries=100):
     print("="*70)
     
     stats = mm.get_stats()
-    print(f"\nSTATS Memory Statistics:")
-    print(f"   Total cases in memory: {stats['total_cases']}")
-    print(f"   Positive cases: {stats['positive_cases']}")
-    print(f"   Negative cases: {stats['negative_cases']}")
-    print(f"   Dedup threshold: {stats['dedup_threshold']:.3f}")
-    print(f"   Similarity samples: {stats['similarity_samples']}")
     
-    print(f"\nRESULTS Deduplication Impact:")
-    print(f"   Queries processed: {num_queries}")
-    print(f"   Cases added: {cases_added}")
-    print(f"   Duplicates rejected: {duplicates_rejected}")
+    print("\n[Memory Contents]")
+    print(f"   Total cases stored: {stats['total_cases']}")
+    print(f"   - Positive cases: {stats['positive_cases']}")
+    print(f"   - Negative cases: {stats['negative_cases']}")
     
-    dedup_rate = (duplicates_rejected / num_queries) * 100
-    memory_reduction = (duplicates_rejected / num_queries) * 100
-    
+    print("\n[Fix 1: Deduplication]")
+    print(f"   Duplicates rejected: {stats['duplicates_rejected']}")
+    dedup_rate = (stats['duplicates_rejected'] / num_queries) * 100 if num_queries > 0 else 0
     print(f"   Deduplication rate: {dedup_rate:.1f}%")
+    
+    print("\n[Fix 2: Negative Validation]")
+    print(f"   Invalid negatives submitted: {submitted_invalid_negatives}")
+    print(f"   Invalid negatives rejected: {stats['invalid_negatives_rejected']}")
+    if submitted_invalid_negatives > 0:
+        rejection_rate = (stats['invalid_negatives_rejected'] / submitted_invalid_negatives) * 100
+        print(f"   Rejection rate: {rejection_rate:.1f}%")
+    
+    print("\n[Overall Impact]")
+    total_rejected = stats['duplicates_rejected'] + stats['invalid_negatives_rejected']
+    total_submitted = num_queries
+    total_stored = stats['total_cases']
+    
+    print(f"   Submitted: {total_submitted}")
+    print(f"   Rejected: {total_rejected} ({total_rejected/total_submitted*100:.1f}%)")
+    print(f"   Stored: {total_stored} ({total_stored/total_submitted*100:.1f}%)")
+    
+    memory_reduction = ((total_submitted - total_stored) / total_submitted) * 100
     print(f"   Memory reduction: {memory_reduction:.1f}%")
     
-    # Efficiency calculation (simulated)
-    # Assume F1 score stays constant at 66.6 (from paper)
+    # Simulated efficiency (CLEARLY MARKED AS SIMULATION)
+    print("\n[Simulated Efficiency - NOT REAL ACCURACY]")
+    print("   (Assumes F1 stays constant at 66.6% from paper)")
+    baseline_memory = total_submitted
+    improved_memory = total_stored
     baseline_f1 = 66.6
-    baseline_memory = num_queries  # Without dedup
-    improved_memory = cases_added  # With dedup
     
-    baseline_efficiency = baseline_f1 / (baseline_memory / 1000)
-    improved_efficiency = baseline_f1 / (improved_memory / 1000)
-    efficiency_improvement = ((improved_efficiency - baseline_efficiency) / baseline_efficiency) * 100
+    if improved_memory > 0:
+        baseline_eff = baseline_f1 / (baseline_memory / 1000)
+        improved_eff = baseline_f1 / (improved_memory / 1000)
+        eff_improvement = ((improved_eff - baseline_eff) / baseline_eff) * 100
+        
+        print(f"   Baseline: {baseline_memory} cases -> Eff: {baseline_eff:.1f}")
+        print(f"   Improved: {improved_memory} cases -> Eff: {improved_eff:.1f}")
+        print(f"   Simulated improvement: {eff_improvement:+.1f}%")
     
-    print(f"\nTARGET Efficiency Analysis (Simulated):")
-    print(f"   Baseline: {baseline_memory} cases → Efficiency: {baseline_efficiency:.1f}")
-    print(f"   Improved: {improved_memory} cases → Efficiency: {improved_efficiency:.1f}")
-    print(f"   Improvement: {efficiency_improvement:+.1f}%")
-    
-    if efficiency_improvement >= 30:
-        print(f"\n   DONE TARGET ACHIEVED! (+{efficiency_improvement:.1f}% >= +30%)")
-    else:
-        print(f"\n   WARNING  Need more: {30 - efficiency_improvement:.1f}% to reach +30% target")
-        print(f"   NOTE Recommendation: Implement Fix 2 & 3 for better results")
-    
-    print("\n" + "="*70 + "\n")
+    print("\n" + "="*70)
+    print("IMPORTANT: These results are from SIMULATION with synthetic data.")
+    print("To prove real accuracy improvement, run the full agent on")
+    print("DeepResearcher dataset with MCP servers enabled.")
+    print("="*70 + "\n")
     
     # Cleanup
     if memory_path.exists():
         memory_path.unlink()
-        print("CLEANUP Cleaned up test memory file\n")
+        print("Cleaned up test memory file.\n")
+    
+    return stats
+
 
 if __name__ == "__main__":
     simulate_agent_run(num_queries=100)
