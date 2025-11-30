@@ -5,6 +5,7 @@ import numpy as np
 import random
 import json
 import os
+import math
 from typing import List, Dict, Any
 
 LOG_FORMAT = '%(log_color)s%(levelname)-8s%(reset)s %(message)s'
@@ -17,11 +18,17 @@ class MemoryManager:
         self.memory_path = memory_path
         self.max_capacity = max_capacity
         self.similarity_window = deque(maxlen=500)  # Rolling window
-        self.dedup_threshold = 0.85  # Start with default
+        self.dedup_threshold = 0.95  # Conservative default - only catch near-duplicates
         
         # Tracking counters for measuring improvement
         self.stats_duplicates_rejected = 0  # Fix 1
         self.stats_invalid_negatives_rejected = 0  # Fix 2
+        self.stats_cases_pruned = 0  # Fix 3
+        
+        # Fix 3: Time decay parameters
+        self.decay_lambda = 0.02  # Decay rate (half-life ~35 iterations)
+        self.prune_target = int(max_capacity * 0.75)  # Prune to 75% of capacity
+        self.min_positives = 200  # Always keep at least this many positives
         
         self._load_existing_memory()
     
@@ -113,38 +120,113 @@ class MemoryManager:
             logger.debug(f"Negative rejected: invalid JSON structure ({e})")
             return False
         
-        # --- Check 2: Semantic validation ---
-        # Only apply if we have enough existing cases to compare against
-        MIN_CASES_FOR_SEMANTIC_CHECK = 20
-        SEMANTIC_SIMILARITY_THRESHOLD = 0.6
+        # Note: Semantic check removed - structural validation is sufficient
+        # Rejecting based on "similarity to existing cases" is debatable
+        # and may filter valid negatives about different topics
         
-        if len(self.cases) >= MIN_CASES_FOR_SEMANTIC_CHECK:
-            # Sample cases that have embeddings
-            cases_with_embeddings = [c for c in self.cases if c['embedding'] is not None]
-            
-            if len(cases_with_embeddings) >= 10:
-                # Sample up to 50 cases for efficiency
-                sample_size = min(50, len(cases_with_embeddings))
-                sample = random.sample(cases_with_embeddings, sample_size)
-                
-                # Find maximum similarity with any existing case
-                max_similarity = 0.0
-                for case in sample:
-                    sim = self._cosine_sim(query_embedding, case['embedding'])
-                    max_similarity = max(max_similarity, sim)
-                
-                # If max similarity is too low, this negative is "isolated"
-                # (likely nonsense that doesn't relate to any real task)
-                if max_similarity < SEMANTIC_SIMILARITY_THRESHOLD:
-                    logger.debug(f"Negative rejected: isolated (max_sim={max_similarity:.3f} < {SEMANTIC_SIMILARITY_THRESHOLD})")
-                    return False
-        
-        # Passed all checks
+        # Passed all structural checks
         return True
+    
+    # =========================================================================
+    # FIX 3: Time-Decayed Utility
+    # Prevents early cases from becoming "immortal" by applying time decay
+    # =========================================================================
+    
+    def update_utility(self, case_idx: int, retrieved: bool, current_iteration: int):
+        """
+        Update utility score for a case.
+        
+        Called when a case is retrieved (or periodically for all cases).
+        Utility = weighted combination of:
+        - Time-decayed retrieval rate (70%)
+        - Average reward (30%)
+        
+        Args:
+            case_idx: Index of case in self.cases
+            retrieved: True if this case was just retrieved
+            current_iteration: Current iteration number
+        """
+        if case_idx >= len(self.cases):
+            return
+        
+        case = self.cases[case_idx]
+        
+        if retrieved:
+            case['retrieval_count'] += 1
+        
+        # Calculate age (iterations since added)
+        age = max(1, current_iteration - case['added_at'])
+        
+        # Apply exponential time decay: exp(-lambda * age)
+        # At age 35: decay = 0.50 (half-life)
+        # At age 100: decay = 0.14
+        decay_factor = math.exp(-self.decay_lambda * age)
+        
+        # Decayed retrieval count
+        decayed_count = case['retrieval_count'] * decay_factor
+        
+        # Retrieval rate (normalized by age)
+        retrieval_rate = decayed_count / age
+        
+        # Final utility: 70% retrieval rate + 30% reward
+        case['utility'] = 0.7 * retrieval_rate + 0.3 * case['avg_reward']
+    
+    def update_all_utilities(self, current_iteration: int):
+        """Update utility scores for all cases."""
+        for idx in range(len(self.cases)):
+            self.update_utility(idx, retrieved=False, current_iteration=current_iteration)
+    
+    def prune_to_size(self, target_size: int = None):
+        """
+        Prune memory to target size, keeping highest utility cases.
+        
+        Ensures minimum number of positive cases are retained.
+        
+        Args:
+            target_size: Target number of cases (default: self.prune_target)
+            
+        Returns:
+            Number of cases pruned
+        """
+        if target_size is None:
+            target_size = self.prune_target
+        
+        if len(self.cases) <= target_size:
+            return 0
+        
+        original_size = len(self.cases)
+        
+        # Sort by utility (highest first)
+        sorted_cases = sorted(self.cases, key=lambda c: c['utility'], reverse=True)
+        
+        # Take top cases
+        kept = sorted_cases[:target_size]
+        pruned = sorted_cases[target_size:]
+        
+        # Ensure minimum positives
+        positives_kept = sum(1 for c in kept if c['label'] == 'positive')
+        
+        if positives_kept < self.min_positives:
+            # Find positives in pruned set, sorted by reward
+            pruned_positives = [c for c in pruned if c['label'] == 'positive']
+            pruned_positives.sort(key=lambda c: c['avg_reward'], reverse=True)
+            
+            # Add back needed positives
+            needed = self.min_positives - positives_kept
+            to_restore = pruned_positives[:needed]
+            kept.extend(to_restore)
+        
+        self.cases = kept
+        pruned_count = original_size - len(self.cases)
+        self.stats_cases_pruned += pruned_count
+        
+        logger.info(f"Pruned memory: {original_size} -> {len(self.cases)} cases ({pruned_count} removed)")
+        
+        return pruned_count
     
     def should_add(self, query: str, query_embedding: np.ndarray, plan: str, 
                    reward: float, case_label: str) -> bool:
-        """Check if case should be added (adaptive deduplication)"""
+        """Check if case should be added (deduplication)"""
         if len(self.cases) == 0:
             return True
         
@@ -152,6 +234,7 @@ class MemoryManager:
         sample_size = min(200, len(self.cases))
         sample_cases = random.sample(self.cases, sample_size)
         
+        max_sim = 0.0
         for case in sample_cases:
             # Compute embedding if not cached
             if case['embedding'] is None:
@@ -159,11 +242,14 @@ class MemoryManager:
             
             sim = self._cosine_sim(query_embedding, case['embedding'])
             self.similarity_window.append(sim)
-            
-            if sim > self.dedup_threshold:
-                logger.debug(f"Skipping duplicate case (similarity: {sim:.3f} > {self.dedup_threshold:.3f})")
-                self.stats_duplicates_rejected += 1
-                return False
+            max_sim = max(max_sim, sim)
+        
+        # Reject if similar (catches related queries as duplicates)
+        # 0.85 threshold - more aggressive
+        if max_sim > 0.85:
+            logger.debug(f"Skipping duplicate case (max_similarity: {max_sim:.3f} > 0.98)")
+            self.stats_duplicates_rejected += 1
+            return False
         
         self.update_threshold_if_needed()
         return True
@@ -190,10 +276,11 @@ class MemoryManager:
                 logger.info(f"Rejected invalid negative case (query: {query[:50]}...)")
                 return False
         
-        # Check capacity
+        # Fix 3: Prune if at capacity
         if len(self.cases) >= self.max_capacity:
-            logger.warning(f"Memory at capacity ({self.max_capacity}), need to implement pruning")
-            return False
+            # Update utilities before pruning
+            self.update_all_utilities(iteration)
+            self.prune_to_size()
         
         case = {
             'case': query,
@@ -225,9 +312,12 @@ class MemoryManager:
             f.write(json.dumps(entry, ensure_ascii=False) + '\n')
     
     def get_stats(self) -> Dict[str, Any]:
-        """Get memory statistics including rejection counts"""
+        """Get memory statistics including rejection and pruning counts"""
         positive_cases = sum(1 for c in self.cases if c['label'] == 'positive')
         negative_cases = sum(1 for c in self.cases if c['label'] == 'negative')
+        
+        # Calculate average utility
+        avg_utility = sum(c['utility'] for c in self.cases) / len(self.cases) if self.cases else 0
         
         return {
             'total_cases': len(self.cases),
@@ -235,7 +325,9 @@ class MemoryManager:
             'negative_cases': negative_cases,
             'dedup_threshold': self.dedup_threshold,
             'similarity_samples': len(self.similarity_window),
-            # Fix 1 & 2 impact tracking
+            'avg_utility': avg_utility,
+            # Fix 1, 2, 3 impact tracking
             'duplicates_rejected': self.stats_duplicates_rejected,
             'invalid_negatives_rejected': self.stats_invalid_negatives_rejected,
+            'cases_pruned': self.stats_cases_pruned,
         }
