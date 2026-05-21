@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from openai import AsyncOpenAI, AsyncAzureOpenAI
+import litellm
 from tenacity import retry, stop_after_attempt, wait_exponential, before_sleep_log
 import logging
 import colorlog
@@ -112,6 +113,50 @@ class OpenAIBackend(ChatBackend):
             ]
         return {"content": msg.content, "tool_calls": tool_calls}
 
+class LiteLLMBackend(ChatBackend):
+    def __init__(self, model: str):
+        self.model = model
+
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=10),
+        reraise=True,
+        before_sleep=before_sleep_log(logger, logging.WARNING),
+    )
+    async def chat(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]] | None = None,
+        tool_choice: str | None = "auto",
+        max_tokens: int = 15000,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_completion_tokens": max_tokens,
+            "drop_params": True,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = tool_choice
+        resp = await litellm.acompletion(**payload)
+        msg = resp.choices[0].message
+        raw_calls = getattr(msg, "tool_calls", None)
+        tool_calls = None
+        if raw_calls:
+            tool_calls = [
+                {
+                    "id": tc.id,
+                    "type": tc.type,
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments,
+                    },
+                }
+                for tc in raw_calls
+            ]
+        return {"content": msg.content, "tool_calls": tool_calls}
+
 # ---------------------------------------------------------------------------
 #   Hierarchical client (trimmed: only essentials kept)
 # ---------------------------------------------------------------------------
@@ -159,9 +204,13 @@ def trim_messages(messages: List[Dict[str, str]], max_tokens: int, model="gpt-3.
 class HierarchicalClient:
     MAX_CYCLES = 3
 
-    def __init__(self, meta_model: str, exec_model: str, is_azure: bool = True):
-        self.meta_llm = OpenAIBackend(meta_model, is_azure)
-        self.exec_llm = OpenAIBackend(exec_model, is_azure)
+    def __init__(self, meta_model: str, exec_model: str, is_azure: bool = True, use_litellm: bool = False):
+        if use_litellm:
+            self.meta_llm: ChatBackend = LiteLLMBackend(meta_model)
+            self.exec_llm: ChatBackend = LiteLLMBackend(exec_model)
+        else:
+            self.meta_llm = OpenAIBackend(meta_model, is_azure)
+            self.exec_llm = OpenAIBackend(exec_model, is_azure)
         self.sessions: Dict[str, ClientSession] = {}
         self.shared_history: List[Dict[str, str]] = []
 
@@ -279,7 +328,8 @@ async def run_single_query(client: HierarchicalClient, question: str, file_path:
 
 async def main_async(args):
     load_dotenv()
-    client = HierarchicalClient(args.meta_model, args.exec_model, os.getenv("USE_AZURE_OPENAI") == "True")
+    use_litellm = os.getenv("USE_LITELLM", "").lower() == "true"
+    client = HierarchicalClient(args.meta_model, args.exec_model, os.getenv("USE_AZURE_OPENAI") == "True", use_litellm=use_litellm)
     await client.connect_to_servers(args.servers)
 
     try:
