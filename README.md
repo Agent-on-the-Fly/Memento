@@ -1,3 +1,5 @@
+[![MseeP.ai Security Assessment Badge](https://mseep.net/pr/memento-teams-memento-badge.png)](https://mseep.ai/app/memento-teams-memento)
+
 # Memento: Fine-tuning LLM Agents **without** Fine-tuning LLMs
 
 > A memory-based, continual-learning framework that helps LLM agents improve from experience **without** updating model weights.
